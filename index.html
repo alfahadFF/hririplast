@@ -178,6 +178,7 @@
         <button type="button" id="camBtn" class="cam-btn" title="بحث بالصورة" onclick="prepareImageSearch(); document.getElementById('imgInput').click()">📷</button>
         <input type="file" id="imgInput" accept="image/*" hidden onchange="searchByImage(this)">
     </div>
+    <div style="font-size:0.62rem; color:#bbb; margin:0 auto 4px; max-width:500px; padding:0 10px;">📷 للبحث بالصورة: صوّر القطعة لحالها من الأمام على خلفية فاضية وفاتحة، وخلّيها تملأ أغلب الصورة</div>
     <div id="img-result"></div>
 
     <div class="filter-btns" id="filter-buttons-container">
@@ -515,6 +516,20 @@
         return c;
     }
 
+    // تدوير الصورة (مربعة 224) بزاوية معينة مع خلفية بيضاء
+    function rotateCanvas(src, deg) {
+        const S = src.width;
+        const c = document.createElement('canvas');
+        c.width = c.height = S;
+        const x = c.getContext('2d');
+        x.fillStyle = '#fff';
+        x.fillRect(0, 0, S, S);
+        x.translate(S / 2, S / 2);
+        x.rotate(deg * Math.PI / 180);
+        x.drawImage(src, -S / 2, -S / 2);
+        return c;
+    }
+
     async function embed(canvas) {
         const t = mobilenetModel.infer(canvas, true);
         const arr = await t.data();
@@ -610,14 +625,22 @@
             if (!catalogIndex.length) throw new Error('empty');
 
             const url = URL.createObjectURL(file);
-            let qEmb;
-            try { qEmb = await embed(toCanvas(await loadImg(url, false))); }
-            finally { URL.revokeObjectURL(url); }
+            const qEmbs = [];
+            try {
+                const base = toCanvas(await loadImg(url, false));
+                for (const deg of [0, 90, 180, 270]) {
+                    qEmbs.push(await embed(deg === 0 ? base : rotateCanvas(base, deg)));
+                }
+            } finally { URL.revokeObjectURL(url); }
 
             const best = {};
             catalogIndex.forEach(e => {
-                let d = 0;
-                for (let i = 0; i < qEmb.length; i++) d += qEmb[i] * e.emb[i];
+                let d = -1;
+                for (const q of qEmbs) {
+                    let t = 0;
+                    for (let i = 0; i < q.length; i++) t += q[i] * e.emb[i];
+                    if (t > d) d = t;
+                }
                 if (best[e.key] === undefined || d > best[e.key]) best[e.key] = d;
             });
             const top = Object.entries(best).sort((a, b) => b[1] - a[1]).slice(0, 5).map(x => x[0]);
