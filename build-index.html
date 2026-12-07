@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>توليد بصمات الكتالوج</title>
+<style>
+  body { font-family: 'Segoe UI', Tahoma, sans-serif; max-width: 520px; margin: 30px auto; padding: 0 14px; background: #f4f6f8; }
+  button { padding: 10px 18px; border: none; border-radius: 8px; background: #111; color: #fff; font-weight: bold; cursor: pointer; font-size: 1rem; }
+  button:disabled { background: #94a3b8; }
+  #log { margin-top: 14px; font-size: 0.9rem; line-height: 1.7; white-space: pre-wrap; }
+  progress { width: 100%; margin-top: 12px; }
+</style>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js"></script>
+</head>
+<body>
+<h3>توليد ملف embeddings.json</h3>
+<p style="font-size:0.85rem;color:#555;margin:8px 0 14px;">شغّلها مرة وحدة (وكل ما تغيّرت صور الكتالوج). بعد ما تخلص نزّل الملف وحطه جنب index.html.</p>
+<button id="go" onclick="run()">ابدأ</button>
+<progress id="bar" value="0" max="1" style="display:none"></progress>
+<div id="log"></div>
+
+<script>
+const SCRIPT_URL = "https://script.google.com/macros/s/AKfycbz7O5VbKtGpuZg1CQu4I2O4XSOD7khH3klzFRZtoHAXheIyWQVtpDHUEpDKlnrZXDpvzg/exec";
+const log = t => document.getElementById('log').innerText = t;
+
+// لازم تطابق نفس الدوال في index.html
+function thumbUrl(url) {
+  return url.includes('/upload/') ? url.replace('/upload/', '/upload/w_224,h_224,c_fit/') : url;
+}
+function loadImg(url) {
+  return new Promise((res, rej) => {
+    const img = new Image(); img.crossOrigin = 'anonymous';
+    img.onload = () => res(img); img.onerror = () => rej(new Error('img')); img.src = url;
+  });
+}
+function toCanvas(img) {
+  const S = 224, c = document.createElement('canvas'); c.width = c.height = S;
+  const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, S, S);
+  const w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+  const k = Math.min(S / w, S / h);
+  x.drawImage(img, (S - w * k) / 2, (S - h * k) / 2, w * k, h * k);
+  return c;
+}
+function quantize(arr) {
+  let m = 0; for (const v of arr) m = Math.max(m, Math.abs(v));
+  m = m || 1;
+  let bin = '';
+  for (let i = 0; i < arr.length; i++) {
+    const q = Math.max(-127, Math.min(127, Math.round(arr[i] / m * 127)));
+    bin += String.fromCharCode(q < 0 ? q + 256 : q);
+  }
+  return btoa(bin);
+}
+
+async function run() {
+  const btn = document.getElementById('go'), bar = document.getElementById('bar');
+  btn.disabled = true; bar.style.display = 'block';
+  try {
+    log('جاري جلب المنتجات...');
+    const r = await fetch(`${SCRIPT_URL}?action=getProducts&t=${Date.now()}`, { cache: 'no-store' });
+    const data = (await r.json()).data || [];
+    const urls = [...new Set(data.map(i => i.img || i['الصورة'] || '').filter(Boolean))];
+    if (!urls.length) throw new Error('ما في صور بالشيت');
+
+    log('جاري تحميل النموذج...');
+    const model = await mobilenet.load({ version: 2, alpha: 1.0 });
+
+    const items = {}; let done = 0, failed = [];
+    bar.max = urls.length;
+    let next = 0;
+    async function worker() {
+      while (next < urls.length) {
+        const u = urls[next++], t = thumbUrl(u);
+        try {
+          const canvas = toCanvas(await loadImg(t));
+          const e = model.infer(canvas, true);
+          items[t] = { q: quantize(await e.data()) };
+          e.dispose();
+        } catch (err) { failed.push(u); }
+        bar.value = ++done;
+        log(`جاري التحليل... ${done}/${urls.length}`);
+      }
+    }
+    await Promise.all(Array.from({ length: 6 }, worker));
+
+    const blob = new Blob([JSON.stringify({ v: 1, items })], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = 'embeddings.json'; a.click();
+    log(`تم: ${Object.keys(items).length} صورة. نزل ملف embeddings.json، حطه جنب index.html.` +
+        (failed.length ? `\nفشل ${failed.length} صورة (ممكن CORS أو رابط خربان):\n` + failed.slice(0, 5).join('\n') : ''));
+  } catch (e) {
+    log('صار خطأ: ' + e.message);
+  } finally { btn.disabled = false; }
+}
+</script>
+</body>
+</html>
