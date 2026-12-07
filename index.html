@@ -560,25 +560,22 @@
         const pairs = collectPairs();
         const pre = await getPrebuilt();
         const embByUrl = {};
-        const index = [];
 
-        // الحالة السريعة: البصمات جاهزة بملف embeddings.json
+        // 1) الجاهز من ملف embeddings.json (سريع)
         if (pre) {
-            pairs.forEach(({ key, url }) => {
+            pairs.forEach(({ url }) => {
+                if (embByUrl[url]) return;
                 const it = pre[thumbUrl(url)];
-                if (!it) return;
-                if (!embByUrl[url]) embByUrl[url] = decodeEmb(it.q);
-                index.push({ key, emb: embByUrl[url] });
+                if (it) embByUrl[url] = decodeEmb(it.q);
             });
-            return index;
         }
 
-        // الحالة الاحتياطية: حساب البصمات عند الزبون (أبطأ، ويُخزّن بالمتصفح)
-        const urls = [...new Set(pairs.map(p => p.url))];
+        // 2) أي صورة جديدة ما هي بالملف (أضافها العميل لاحقاً): نحسبها تلقائياً ونخزنها بالمتصفح
+        const missing = [...new Set(pairs.map(p => p.url))].filter(u => !embByUrl[u]);
         let next = 0;
         async function worker() {
-            while (next < urls.length) {
-                const u = urls[next++];
+            while (next < missing.length) {
+                const u = missing[next++];
                 const turl = thumbUrl(u);
                 const ck = EMB_CACHE_VER + '|' + turl;
                 let emb = await cacheGet(ck);
@@ -592,8 +589,8 @@
             }
         }
         await Promise.all(Array.from({ length: 6 }, worker));
-        pairs.forEach(({ key, url }) => { if (embByUrl[url]) index.push({ key, emb: embByUrl[url] }); });
-        return index;
+
+        return pairs.filter(({ url }) => embByUrl[url]).map(({ key, url }) => ({ key, emb: embByUrl[url] }));
     }
 
     async function searchByImage(input) {
