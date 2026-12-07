@@ -175,7 +175,7 @@
 
     <div class="search-container">
         <input type="text" id="searchInput" class="search-box" placeholder="🔍 ابحث عن صنف، قياس، أو كود..." oninput="onSearchInput()">
-        <button type="button" id="camBtn" class="cam-btn" title="بحث بالصورة" onclick="document.getElementById('imgInput').click()">📷</button>
+        <button type="button" id="camBtn" class="cam-btn" title="بحث بالصورة" onclick="prepareImageSearch(); document.getElementById('imgInput').click()">📷</button>
         <input type="file" id="imgInput" accept="image/*" hidden onchange="searchByImage(this)">
     </div>
     <div id="img-result"></div>
@@ -410,9 +410,12 @@
     /* ================= البحث بالصورة (مجاني داخل المتصفح) ================= */
     const TFJS_URL = 'https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js';
     const MOBILENET_URL = 'https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js';
+    const EMB_FILE = 'embeddings.json'; // بصمات الكتالوج الجاهزة (يولّدها build-index.html)
     const EMB_CACHE_VER = 'v1';
     let mobilenetModel = null;
+    let modelPromise = null;
     let catalogIndex = null; // [{key, emb}]
+    let prebuilt;            // undefined = لم يُحمّل بعد، null = غير موجود
 
     function loadScript(src) {
         return new Promise((resolve, reject) => {
@@ -424,15 +427,36 @@
         });
     }
 
-    async function ensureModel() {
-        if (mobilenetModel) return mobilenetModel;
-        if (!window.tf) await loadScript(TFJS_URL);
-        if (!window.mobilenet) await loadScript(MOBILENET_URL);
-        mobilenetModel = await mobilenet.load({ version: 2, alpha: 1.0 });
-        return mobilenetModel;
+    function ensureModel() {
+        if (!modelPromise) {
+            modelPromise = (async () => {
+                if (!window.tf) await loadScript(TFJS_URL);
+                if (!window.mobilenet) await loadScript(MOBILENET_URL);
+                mobilenetModel = await mobilenet.load({ version: 2, alpha: 1.0 });
+                return mobilenetModel;
+            })().catch(e => { modelPromise = null; throw e; });
+        }
+        return modelPromise;
     }
 
-    // كاش البصمات داخل المتصفح حتى ما يعيد تحليل الصور كل مرة
+    async function getPrebuilt() {
+        if (prebuilt !== undefined) return prebuilt;
+        try {
+            const r = await fetch(EMB_FILE, { cache: 'no-cache' });
+            if (!r.ok) throw new Error('no file');
+            const j = await r.json();
+            prebuilt = j.items || null;
+        } catch (e) { prebuilt = null; }
+        return prebuilt;
+    }
+
+    // نبدأ التحميل بالخلفية لما الزبون يضغط 📷، فيكون جاهز قبل ما ينتهي من التصوير
+    function prepareImageSearch() {
+        ensureModel().catch(() => {});
+        getPrebuilt();
+    }
+
+    // كاش البصمات داخل المتصفح (يُستخدم فقط إذا ما في ملف embeddings.json)
     let dbPromise = null;
     function openDb() {
         if (!dbPromise) {
@@ -462,7 +486,7 @@
         } catch (e) {}
     }
 
-    // تصغير صورة كلوديناري لتسريع التحميل
+    // تصغير صورة كلوديناري لتسريع التحميل (لازم تطابق نفس الدالة في build-index.html)
     function thumbUrl(url) {
         return url.includes('/upload/') ? url.replace('/upload/', '/upload/w_224,h_224,c_fit/') : url;
     }
@@ -503,7 +527,23 @@
         return out;
     }
 
-    async function buildIndex(onProgress) {
+    // فك البصمة المخزنة (int8 بصيغة base64) وإعادة تطبيعها
+    function decodeEmb(q) {
+        const bin = atob(q);
+        const out = new Float32Array(bin.length);
+        let n = 0;
+        for (let i = 0; i < bin.length; i++) {
+            let b = bin.charCodeAt(i);
+            if (b > 127) b -= 256;
+            out[i] = b;
+            n += b * b;
+        }
+        n = Math.sqrt(n) || 1;
+        for (let i = 0; i < out.length; i++) out[i] /= n;
+        return out;
+    }
+
+    function collectPairs() {
         const pairs = [];
         const seen = new Set();
         productData.forEach(p => {
@@ -513,28 +553,46 @@
                 if (!seen.has(k)) { seen.add(k); pairs.push({ key: p.key, url: u }); }
             });
         });
+        return pairs;
+    }
 
+    async function buildIndex() {
+        const pairs = collectPairs();
+        const pre = await getPrebuilt();
         const embByUrl = {};
         const index = [];
-        for (let i = 0; i < pairs.length; i++) {
-            const { key, url } = pairs[i];
-            onProgress(i + 1, pairs.length);
-            if (!embByUrl[url]) {
-                const turl = thumbUrl(url);
+
+        // الحالة السريعة: البصمات جاهزة بملف embeddings.json
+        if (pre) {
+            pairs.forEach(({ key, url }) => {
+                const it = pre[thumbUrl(url)];
+                if (!it) return;
+                if (!embByUrl[url]) embByUrl[url] = decodeEmb(it.q);
+                index.push({ key, emb: embByUrl[url] });
+            });
+            return index;
+        }
+
+        // الحالة الاحتياطية: حساب البصمات عند الزبون (أبطأ، ويُخزّن بالمتصفح)
+        const urls = [...new Set(pairs.map(p => p.url))];
+        let next = 0;
+        async function worker() {
+            while (next < urls.length) {
+                const u = urls[next++];
+                const turl = thumbUrl(u);
                 const ck = EMB_CACHE_VER + '|' + turl;
                 let emb = await cacheGet(ck);
                 if (!emb) {
                     try {
-                        const img = await loadImg(turl, true);
-                        emb = await embed(toCanvas(img));
+                        emb = await embed(toCanvas(await loadImg(turl, true)));
                         cacheSet(ck, emb);
                     } catch (e) { emb = null; }
                 }
-                embByUrl[url] = emb || false;
-                await new Promise(r => setTimeout(r, 0)); // نترك الشاشة تتحدث
+                embByUrl[u] = emb || false;
             }
-            if (embByUrl[url]) index.push({ key, emb: embByUrl[url] });
         }
+        await Promise.all(Array.from({ length: 6 }, worker));
+        pairs.forEach(({ key, url }) => { if (embByUrl[url]) index.push({ key, emb: embByUrl[url] }); });
         return index;
     }
 
@@ -546,20 +604,14 @@
         const box = document.getElementById('img-result');
         const camBtn = document.getElementById('camBtn');
         box.style.display = 'block';
+        box.innerText = 'جاري تحليل الصورة... ⏳';
         camBtn.disabled = true;
 
         try {
-            box.innerText = 'جاري تحميل أداة التحليل... ⏳';
             await ensureModel();
-
-            if (!catalogIndex) {
-                catalogIndex = await buildIndex((i, n) => {
-                    box.innerText = `جاري تجهيز الكتالوج (مرة واحدة فقط)... ${i}/${n}`;
-                });
-            }
+            if (!catalogIndex) catalogIndex = await buildIndex();
             if (!catalogIndex.length) throw new Error('empty');
 
-            box.innerText = 'جاري تحليل الصورة... ⏳';
             const url = URL.createObjectURL(file);
             let qEmb;
             try { qEmb = await embed(toCanvas(await loadImg(url, false))); }
